@@ -604,7 +604,7 @@ std::vector<uint8_t> build_test_mp4(const std::vector<uint8_t>& sps,
             std::vector<uint8_t> amdia;
             append_vec(amdia, make_box("hdlr", ahdlr));
             append_vec(amdia, make_box("minf", make_box("stbl", astbl)));
-            append_vec(moov_p, make_box("trak", amdia));
+            append_vec(moov_p, make_box("trak", make_box("mdia", amdia)));
         }
 
         if (opts.add_padding || opts.add_iloc_udta_qt_zero) {
@@ -1726,6 +1726,136 @@ void suite7_review_regressions() {
         std::vector<uint8_t> hrd_out;
         CHECK(convert_annexb_buffer(hrd_stream.data(), hrd_stream.size(), hrd_out, wcfg));
         CHECK(got_hrd_warning);
+    }
+
+    // R14: Non-mdat raw scan catches iloc inside meco/unknown box, cmov, and unknown stco outside stbl;
+    //      empty stco (entry_count == 0) in a valid track is NOT a false positive.
+    {
+        IsoBuildOpts o;
+        o.moov_first = false;
+        o.add_padding = false;
+        auto clean_mp4 = build_test_mp4(base_sps, base_pps, base_samples, o);
+
+        // Build a converted copy of clean_mp4 first to test --verify negative detection
+        auto p_clean_in = dir / "r14_clean_in.mp4";
+        auto p_clean_out = dir / "r14_clean_out.mp4";
+        write_all(p_clean_in, clean_mp4);
+        CHECK(convert_file(p_clean_in, p_clean_out, force_cfg));
+        auto clean_out_bytes = read_all(p_clean_out);
+
+        // 14a: iloc inside top-level meco -> meta -> iloc (mirrors meco_iloc.mp4)
+        {
+            std::vector<uint8_t> iloc_pay(22u, 0u);
+            std::vector<uint8_t> meta_pay(4u, 0u);
+            append_vec(meta_pay, make_box("iloc", iloc_pay));
+            auto meco_box = make_box("meco", make_box("meta", meta_pay));
+
+            auto mp4_in = clean_mp4;
+            append_vec(mp4_in, meco_box);
+            auto p_in = dir / "r14a_meco_iloc.mp4";
+            write_all(p_in, mp4_in);
+            CHECK(!convert_file(p_in, p_in, force_cfg));
+            CHECK(read_all(p_in) == mp4_in);
+
+            // --verify must reject a shifted file carrying meco/iloc
+            auto mp4_shifted = clean_out_bytes;
+            append_vec(mp4_shifted, meco_box);
+            auto p_shifted = dir / "r14a_meco_shifted.mp4";
+            write_all(p_shifted, mp4_shifted);
+            CHECK(!verify_equal(p_in, p_shifted, [](MessageLevel, std::string_view) {}));
+        }
+
+        // 14b: iloc inside an arbitrary unknown container inside moov (covers mere, mdia/meta, etc.)
+        {
+            auto mp4 = clean_mp4;
+            std::size_t moov_off = 0;
+            for (std::size_t i = 4; i + 4 <= mp4.size(); ++i) {
+                if (std::memcmp(mp4.data() + i, "moov", 4) == 0) { moov_off = i - 4u; break; }
+            }
+            auto unk_box = make_box("mere", make_box("iloc", std::vector<uint8_t>(16u, 0u)));
+            const uint32_t old_moov_sz = read_be32(mp4.data() + moov_off);
+            write_be32(mp4.data() + moov_off, old_moov_sz + static_cast<uint32_t>(unk_box.size()));
+            mp4.insert(mp4.begin() + static_cast<std::ptrdiff_t>(moov_off + old_moov_sz),
+                       unk_box.begin(), unk_box.end());
+            auto p_in = dir / "r14b_mere_iloc.mp4";
+            write_all(p_in, mp4);
+            CHECK(!convert_file(p_in, p_in, force_cfg));
+            CHECK(read_all(p_in) == mp4);
+        }
+
+        // 14c: cmov (compressed moov) inside moov
+        {
+            auto mp4 = clean_mp4;
+            std::size_t moov_off = 0;
+            for (std::size_t i = 4; i + 4 <= mp4.size(); ++i) {
+                if (std::memcmp(mp4.data() + i, "moov", 4) == 0) { moov_off = i - 4u; break; }
+            }
+            auto cmov_box = make_box("cmov", std::vector<uint8_t>(16u, 0u));
+            const uint32_t old_moov_sz = read_be32(mp4.data() + moov_off);
+            write_be32(mp4.data() + moov_off, old_moov_sz + static_cast<uint32_t>(cmov_box.size()));
+            mp4.insert(mp4.begin() + static_cast<std::ptrdiff_t>(moov_off + old_moov_sz),
+                       cmov_box.begin(), cmov_box.end());
+            auto p_in = dir / "r14c_cmov.mp4";
+            write_all(p_in, mp4);
+            CHECK(!convert_file(p_in, p_in, force_cfg));
+            CHECK(read_all(p_in) == mp4);
+        }
+
+        // 14d: unknown stco hidden outside stbl (e.g. inside an unknown container at top level)
+        {
+            std::vector<uint8_t> rogue_stco_pay(12u, 0u);
+            write_be32(rogue_stco_pay.data() + 4, 1u); // entry_count = 1
+            write_be32(rogue_stco_pay.data() + 8, 40u);
+            auto rogue_wrap = make_box("xtra", make_box("stco", rogue_stco_pay));
+
+            auto mp4_in = clean_mp4;
+            append_vec(mp4_in, rogue_wrap);
+            auto p_in = dir / "r14d_rogue_stco.mp4";
+            write_all(p_in, mp4_in);
+            CHECK(!convert_file(p_in, p_in, force_cfg));
+            CHECK(read_all(p_in) == mp4_in);
+
+            auto mp4_shifted = clean_out_bytes;
+            append_vec(mp4_shifted, rogue_wrap);
+            auto p_shifted = dir / "r14d_rogue_shifted.mp4";
+            write_all(p_shifted, mp4_shifted);
+            CHECK(!verify_equal(p_in, p_shifted, [](MessageLevel, std::string_view) {}));
+        }
+
+        // 14e: control — valid track with empty stco (entry_count == 0) must still convert cleanly
+        {
+            auto mp4 = clean_mp4;
+            std::size_t moov_off = 0;
+            for (std::size_t i = 4; i + 4 <= mp4.size(); ++i) {
+                if (std::memcmp(mp4.data() + i, "moov", 4) == 0) { moov_off = i - 4u; break; }
+            }
+            std::vector<uint8_t> estsd(8u, 0u);
+            std::vector<uint8_t> estsz(12u, 0u);
+            std::vector<uint8_t> estsc(8u, 0u);
+            std::vector<uint8_t> estco(8u, 0u); // entry_count = 0
+            std::vector<uint8_t> estbl;
+            append_vec(estbl, make_box("stsd", estsd));
+            append_vec(estbl, make_box("stsz", estsz));
+            append_vec(estbl, make_box("stsc", estsc));
+            append_vec(estbl, make_box("stco", estco));
+            std::vector<uint8_t> ehdlr(24u, 0u);
+            std::memcpy(ehdlr.data() + 8, "text", 4);
+            std::vector<uint8_t> emdia;
+            append_vec(emdia, make_box("hdlr", ehdlr));
+            append_vec(emdia, make_box("minf", make_box("stbl", estbl)));
+            auto empty_trak = make_box("trak", make_box("mdia", emdia));
+            const uint32_t old_moov_sz = read_be32(mp4.data() + moov_off);
+            write_be32(mp4.data() + moov_off, old_moov_sz + static_cast<uint32_t>(empty_trak.size()));
+            mp4.insert(mp4.begin() + static_cast<std::ptrdiff_t>(moov_off + old_moov_sz),
+                       empty_trak.begin(), empty_trak.end());
+            auto p_in = dir / "r14e_empty_stco_in.mp4";
+            auto p_out = dir / "r14e_empty_stco_out.mp4";
+            write_all(p_in, mp4);
+            Stats st;
+            CHECK(convert_file(p_in, p_out, force_cfg, &st));
+            CHECK(st.modified);
+            CHECK(verify_equal(p_in, p_out, [](MessageLevel, std::string_view) {}));
+        }
     }
 
     std::filesystem::remove_all(dir);

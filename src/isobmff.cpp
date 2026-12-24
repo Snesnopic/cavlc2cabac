@@ -171,7 +171,26 @@ struct UnsafeBoxFlags {
     bool has_gps = false;
     bool has_c2pa = false;
     bool has_offset_idx = false;
+    bool has_saio = false;
+    bool has_cmov = false;
+    bool has_unknown_stco = false;
+
+    [[nodiscard]] bool any() const {
+        return has_iloc || has_gps || has_c2pa || has_offset_idx ||
+               has_saio || has_cmov || has_unknown_stco;
+    }
 };
+
+std::string describe_unsafe_flags(const UnsafeBoxFlags& f) {
+    if (f.has_unknown_stco) return "chunk offset table (stco/co64) outside parsed sample tables";
+    if (f.has_iloc) return "iloc item offsets";
+    if (f.has_saio) return "saio auxiliary offset table";
+    if (f.has_gps) return "camera gps offset table";
+    if (f.has_cmov) return "compressed movie header (cmov)";
+    if (f.has_c2pa) return "C2PA/JUMBF manifest";
+    if (f.has_offset_idx) return "segment/fragment offset index (sidx/ssix/mfra)";
+    return "offset-dependent box";
+}
 
 bool is_c2pa_uuid_mem(const uint8_t* base, uint64_t base_off, const Box& b) {
     if (!b.is("uuid") || b.payload_size() < 16u) return false;
@@ -586,12 +605,147 @@ struct TrackInfo {
     uint64_t stsz_entries_rel = 0;
     std::vector<uint32_t> sample_sizes;
 
+    bool has_stco = false;
     bool co64 = false;
     uint64_t stco_entries_rel = 0;
     std::vector<uint64_t> chunk_offsets;
 
     std::vector<StscEntry> stsc;
 };
+
+// scan every non-mdat byte for unknown stco/co64 tables and offset-bearing or signed boxes
+// regardless of container hierarchy (covers meco, mere, mdia/meta, and unknown boxes)
+bool scan_non_mdat_range(std::ifstream& in, uint64_t pos, uint64_t end,
+                         uint64_t file_size,
+                         const std::vector<uint64_t>& known_stco_entries,
+                         UnsafeBoxFlags& flags) {
+    constexpr std::size_t kOverlap = 32u; // up to 16B largesize header + 16B C2PA UUID / FullBox header
+    std::vector<uint8_t> buf(kStreamBufBytes);
+    while (pos < end) {
+        const std::size_t want = static_cast<std::size_t>(
+            std::min<uint64_t>(buf.size(), file_size - pos));
+        in.clear();
+        in.seekg(static_cast<std::streamoff>(pos));
+        in.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(want));
+        if (!in) return false;
+
+        for (std::size_t i = 0; i + 8u <= want && pos + i < end; ++i) {
+            const uint8_t* p = buf.data() + i;
+            const uint8_t* type = p + 4u;
+            const auto is = [&](const char (&fourcc)[5]) {
+                return std::memcmp(type, fourcc, 4) == 0;
+            };
+            const uint64_t box_pos = pos + i;
+            const uint64_t rem = file_size - box_pos;
+
+            if (is("stco") || is("co64")) {
+                const uint32_t sz32 = read_be32(p);
+                const uint64_t width = is("co64") ? 8u : 4u;
+                if (sz32 == 1u) {
+                    if (i + 24u <= want) {
+                        const uint64_t entries = box_pos + 24u;
+                        const uint32_t cnt = read_be32(p + 20u);
+                        if (cnt <= (file_size - entries) / width &&
+                            !std::binary_search(known_stco_entries.begin(),
+                                                known_stco_entries.end(), entries)) {
+                            flags.has_unknown_stco = true;
+                        }
+                    }
+                } else if (i + 16u <= want) {
+                    const uint64_t entries = box_pos + 16u;
+                    const uint32_t cnt = read_be32(p + 12u);
+                    if (cnt <= (file_size - entries) / width &&
+                        !std::binary_search(known_stco_entries.begin(),
+                                            known_stco_entries.end(), entries)) {
+                        flags.has_unknown_stco = true;
+                    }
+                }
+            } else if (is("iloc") || is("saio") || is("gps ") || is("cmov") ||
+                       is("sidx") || is("ssix") || is("mfra") || is("tfra")) {
+                const uint32_t sz32 = read_be32(p);
+                bool plausible = false;
+                if (sz32 == 0u) {
+                    plausible = (rem >= 8u);
+                } else if (sz32 == 1u) {
+                    if (i + 16u <= want) {
+                        const uint64_t sz64 = read_be64(p + 8u);
+                        plausible = (sz64 >= 16u && sz64 <= rem);
+                    }
+                } else {
+                    plausible = (sz32 >= 8u && sz32 <= rem);
+                }
+                if (plausible) {
+                    if (is("iloc")) flags.has_iloc = true;
+                    else if (is("saio")) flags.has_saio = true;
+                    else if (is("gps ")) flags.has_gps = true;
+                    else if (is("cmov")) flags.has_cmov = true;
+                    else flags.has_offset_idx = true;
+                }
+            } else if (is("uuid")) {
+                const uint32_t sz32 = read_be32(p);
+                if (sz32 == 1u) {
+                    if (i + 32u <= want) {
+                        const uint64_t sz64 = read_be64(p + 8u);
+                        if (sz64 >= 32u && sz64 <= rem &&
+                            std::memcmp(p + 16u, kC2paJumbfUuid, 16) == 0) {
+                            flags.has_c2pa = true;
+                        }
+                    }
+                } else if (i + 24u <= want) {
+                    const bool plausible = (sz32 == 0u && rem >= 24u) ||
+                                           (sz32 >= 24u && sz32 <= rem);
+                    if (plausible && std::memcmp(p + 8u, kC2paJumbfUuid, 16) == 0) {
+                        flags.has_c2pa = true;
+                    }
+                }
+            } else if (is("c2pa") || is("jumb")) {
+                const uint32_t sz32 = read_be32(p);
+                if (sz32 == 0u || (sz32 >= 8u && sz32 <= rem)) {
+                    flags.has_c2pa = true;
+                }
+            }
+        }
+
+        if (want < buf.size() || pos + want >= end + kOverlap) break;
+        pos += want - kOverlap + 1u;
+    }
+    return true;
+}
+
+bool scan_non_mdat_unknown_offsets(std::ifstream& in,
+                                   const std::vector<Box>& mdats,
+                                   uint64_t file_size,
+                                   uint64_t moov_start,
+                                   const std::vector<TrackInfo>& tracks,
+                                   UnsafeBoxFlags& flags) {
+    std::vector<uint64_t> known;
+    known.reserve(tracks.size());
+    for (const auto& tr : tracks) {
+        if (tr.has_stco) known.push_back(moov_start + tr.stco_entries_rel);
+    }
+    std::sort(known.begin(), known.end());
+
+    std::vector<std::pair<uint64_t, uint64_t>> skipped;
+    skipped.reserve(mdats.size());
+    for (const auto& mb : mdats) {
+        if (mb.payload_size() > 0u) {
+            skipped.emplace_back(mb.payload_start(), mb.end());
+        }
+    }
+    std::sort(skipped.begin(), skipped.end());
+
+    uint64_t pos = 0;
+    for (const auto& [s, e] : skipped) {
+        if (s > pos) {
+            if (!scan_non_mdat_range(in, pos, s, file_size, known, flags)) return false;
+        }
+        pos = std::max(pos, e);
+    }
+    if (pos < file_size) {
+        if (!scan_non_mdat_range(in, pos, file_size, file_size, known, flags)) return false;
+    }
+    return true;
+}
 
 struct ChunkRef {
     std::size_t track_idx = 0;
@@ -889,6 +1043,7 @@ bool parse_track(const uint8_t* moov_data, uint64_t moov_start,
                             err = "stco/co64 entry count out of range";
                             return false;
                         }
+                        tr.has_stco = true;
                         tr.co64 = is64;
                         tr.stco_entries_rel = (sc.payload_start() + 8u) - moov_start;
                         tr.chunk_offsets.resize(cnt);
@@ -1653,6 +1808,16 @@ bool process_isobmff_file(const std::filesystem::path& input,
         tracks.push_back(std::move(tr));
     }
 
+    if (!scan_non_mdat_unknown_offsets(in, mdats, file_size, moov_box.start, tracks, unsafe)) {
+        msg.report(MessageLevel::error, "failed scanning non-mdat boxes for offset tables: " + input.u8string());
+        return false;
+    }
+    if (unsafe.any()) {
+        msg.report(MessageLevel::error,
+                   "ISOBMFF contains " + describe_unsafe_flags(unsafe) + ", refusing: " + input.u8string());
+        return false;
+    }
+
     if (convertible_tracks == 0u && avc3_empty_candidates == 0u) {
         msg.report(MessageLevel::info, "no convertible H.264 CAVLC video track found, leaving untouched");
         stats.modified = false;
@@ -2209,6 +2374,10 @@ bool verify_isobmff_files(const std::filesystem::path& a,
             if (!parse_track(out.moov_buf.data(), out.moov_box.start, out.moov_box, c, tr, err)) return false;
             out.tracks.push_back(std::move(tr));
         }
+        if (!scan_non_mdat_unknown_offsets(out.in, out.mdats, out.file_size,
+                                           out.moov_box.start, out.tracks, out.unsafe)) {
+            return false;
+        }
         return build_track_chunks(out.tracks, out.mdats, out.file_size, out.chunks, err);
     };
 
@@ -2265,11 +2434,10 @@ bool verify_isobmff_files(const std::filesystem::path& a,
         return true;
     }
 
-    if (pa.unsafe.has_iloc || pb.unsafe.has_iloc ||
-        pa.unsafe.has_gps || pb.unsafe.has_gps ||
-        pa.unsafe.has_c2pa || pb.unsafe.has_c2pa ||
-        pa.unsafe.has_offset_idx || pb.unsafe.has_offset_idx) {
-        msg.report(MessageLevel::error, "verify_equal: modified file contains offset-dependent or signed box (iloc/gps/c2pa/sidx)");
+    if (pa.unsafe.any() || pb.unsafe.any()) {
+        const auto& uf = pa.unsafe.any() ? pa.unsafe : pb.unsafe;
+        msg.report(MessageLevel::error,
+                   "verify_equal: modified file contains " + describe_unsafe_flags(uf));
         return false;
     }
     if (pa.tracks.size() != pb.tracks.size() || pa.mdats.size() != pb.mdats.size()) return false;
