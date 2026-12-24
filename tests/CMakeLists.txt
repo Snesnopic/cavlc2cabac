@@ -1,0 +1,10 @@
+add_executable(cavlc2cabac_tests unit_tests.cpp)
+target_link_libraries(cavlc2cabac_tests PRIVATE cavlc2cabac_lib)
+target_include_directories(cavlc2cabac_tests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+if(MSVC)
+    target_compile_options(cavlc2cabac_tests PRIVATE /W4 /permissive-)
+else()
+    target_compile_options(cavlc2cabac_tests PRIVATE -Wall -Wextra -Wpedantic -Wconversion -Wsign-conversion -Wshadow)
+endif()
+
+add_test(NAME cavlc2cabac_tests COMMAND cavlc2cabac_tests)
