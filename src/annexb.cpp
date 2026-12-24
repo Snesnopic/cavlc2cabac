@@ -4,8 +4,10 @@
 #include "h264_slice.hpp"
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -51,30 +53,33 @@ bool read_file_bytes(const std::filesystem::path& p, std::vector<uint8_t>& out, 
     return true;
 }
 
-bool decode_stream_slices(const uint8_t* data, std::size_t size,
-                          std::vector<SliceData>& slices,
-                          std::vector<uint8_t>& non_vcl_signature,
-                          std::string& err,
-                          const Config* cfg = nullptr) {
-    slices.clear();
-    non_vcl_signature.clear();
+struct VerifySliceRef {
+    std::size_t nal_idx = 0;
+    uint32_t sps_idx = 0;
+    uint32_t pps_idx = 0;
+};
 
+struct PrescannedAnnexB {
     std::vector<AnnexBNal> nals;
-    if (!parse_annexb_nals(data, size, nals, err)) return false;
+    std::vector<Sps> sps_pool;
+    std::vector<Pps> pps_pool;
+    std::vector<VerifySliceRef> slices;
+    std::vector<uint8_t> non_vcl_signature;
+};
 
-    struct DecodeJob {
-        std::size_t nal_idx = 0;
-        Sps sps;
-        Pps pps;
-    };
+bool prescan_annexb_verify_stream(const uint8_t* data, std::size_t size,
+                                  PrescannedAnnexB& out, std::string& err) {
+    out = PrescannedAnnexB{};
+    if (!parse_annexb_nals(data, size, out.nals, err)) return false;
 
     Sps sps_tab[32];
     Pps pps_tab[256];
-    std::vector<DecodeJob> jobs;
+    std::array<uint32_t, 32> sps_pool_idx{};
+    std::array<uint32_t, 256> pps_pool_idx{};
     std::vector<uint8_t> rbsp;
 
-    for (std::size_t i = 0; i < nals.size(); ++i) {
-        const auto& nal = nals[i];
+    for (std::size_t i = 0; i < out.nals.size(); ++i) {
+        const auto& nal = out.nals[i];
         const uint8_t t = nal.nal_type();
         if (is_unsupported_nal_type(t)) {
             err = "unsupported NAL unit type";
@@ -87,20 +92,24 @@ bool decode_stream_slices(const uint8_t* data, std::size_t size,
             if (!parse_sps(rbsp.data(), rbsp.size(), sps, err)) return false;
             if (!sps.supported) { err = sps.unsupported_reason; return false; }
             sps_tab[sps.sps_id] = sps;
+            sps_pool_idx[sps.sps_id] = static_cast<uint32_t>(out.sps_pool.size());
+            out.sps_pool.push_back(std::move(sps));
             std::vector<uint8_t> canon_sps;
-            if (!rewrite_sps_for_cabac(rbsp.data(), rbsp.size(), sps, canon_sps)) return false;
-            non_vcl_signature.push_back(7u);
-            non_vcl_signature.insert(non_vcl_signature.end(), canon_sps.begin(), canon_sps.end());
+            if (!rewrite_sps_for_cabac(rbsp.data(), rbsp.size(), out.sps_pool.back(), canon_sps)) return false;
+            out.non_vcl_signature.push_back(7u);
+            out.non_vcl_signature.insert(out.non_vcl_signature.end(), canon_sps.begin(), canon_sps.end());
         } else if (t == 8u) {
             if (!ebsp_to_rbsp(p + 1u, nal.payload_len - 1u, rbsp, err)) return false;
             Pps pps;
             if (!parse_pps(rbsp.data(), rbsp.size(), pps, err)) return false;
             if (!pps.supported) { err = pps.unsupported_reason; return false; }
             pps_tab[pps.pps_id] = pps;
+            pps_pool_idx[pps.pps_id] = static_cast<uint32_t>(out.pps_pool.size());
+            out.pps_pool.push_back(std::move(pps));
             std::vector<uint8_t> canon_pps;
-            if (!rewrite_pps_for_cabac(rbsp.data(), rbsp.size(), pps, canon_pps)) return false;
-            non_vcl_signature.push_back(8u);
-            non_vcl_signature.insert(non_vcl_signature.end(), canon_pps.begin(), canon_pps.end());
+            if (!rewrite_pps_for_cabac(rbsp.data(), rbsp.size(), out.pps_pool.back(), canon_pps)) return false;
+            out.non_vcl_signature.push_back(8u);
+            out.non_vcl_signature.insert(out.non_vcl_signature.end(), canon_pps.begin(), canon_pps.end());
         } else if (t == 1u || t == 5u) {
             if (!ebsp_to_rbsp(p + 1u, nal.payload_len - 1u, rbsp, err)) return false;
             SliceHeader sh;
@@ -110,65 +119,40 @@ bool decode_stream_slices(const uint8_t* data, std::size_t size,
                                     sps_tab, pps_tab, sh, sp, pp, err)) {
                 return false;
             }
-            DecodeJob dj;
-            dj.nal_idx = i;
-            dj.sps = *sp;
-            dj.pps = *pp;
-            jobs.push_back(dj);
+            VerifySliceRef ref;
+            ref.nal_idx = i;
+            ref.sps_idx = sps_pool_idx[sp->sps_id];
+            ref.pps_idx = pps_pool_idx[pp->pps_id];
+            out.slices.push_back(ref);
         } else {
             // preserve non-VCL NAL payload verbatim for comparison (SEI, AUD, filler, etc.)
-            non_vcl_signature.push_back(t);
-            non_vcl_signature.insert(non_vcl_signature.end(), p, p + nal.payload_len);
+            out.non_vcl_signature.push_back(t);
+            out.non_vcl_signature.insert(out.non_vcl_signature.end(), p, p + nal.payload_len);
         }
     }
-    if (jobs.empty()) return false;
+    return !out.slices.empty();
+}
 
-    slices.resize(jobs.size());
-    std::vector<std::string> job_errs(jobs.size());
-    std::vector<uint8_t> job_ok(jobs.size(), 0u);
-    Config local_cfg;
-    local_cfg.max_threads = 1u;
-    const Config& run_cfg = cfg ? *cfg : local_cfg;
-
-    run_parallel(jobs.size(), run_cfg, [&](std::size_t j) {
-        const DecodeJob& dj = jobs[j];
-        const AnnexBNal& nal = nals[dj.nal_idx];
-        const uint8_t* p = data + nal.payload_off;
-        std::vector<uint8_t> lrbsp;
-        std::string lerr;
-        if (!ebsp_to_rbsp(p + 1u, nal.payload_len - 1u, lrbsp, lerr)) {
-            job_errs[j] = std::move(lerr);
-            return;
-        }
-        Sps local_sps[32];
-        Pps local_pps[256];
-        local_sps[dj.sps.sps_id] = dj.sps;
-        local_pps[dj.pps.pps_id] = dj.pps;
-        SliceHeader sh;
-        const Sps* sp = nullptr;
-        const Pps* pp = nullptr;
-        if (!parse_slice_header(lrbsp.data(), lrbsp.size(), nal.header,
-                                local_sps, local_pps, sh, sp, pp, lerr)) {
-            job_errs[j] = std::move(lerr);
-            return;
-        }
-        const bool ok = pp->entropy_coding_mode_flag
-            ? decode_cabac_slice(lrbsp.data(), lrbsp.size(), *sp, sh, slices[j], lerr)
-            : decode_cavlc_slice(lrbsp.data(), lrbsp.size(), *sp, sh, slices[j], lerr);
-        if (!ok) {
-            job_errs[j] = std::move(lerr);
-            return;
-        }
-        job_ok[j] = 1u;
-    });
-
-    for (std::size_t j = 0; j < jobs.size(); ++j) {
-        if (!job_ok[j]) {
-            err = job_errs[j];
-            return false;
-        }
+bool decode_one_verify_slice(const uint8_t* data, const AnnexBNal& nal,
+                             const Sps& sps, const Pps& pps,
+                             SliceData& out, std::string& err) {
+    const uint8_t* p = data + nal.payload_off;
+    std::vector<uint8_t> rbsp;
+    if (!ebsp_to_rbsp(p + 1u, nal.payload_len - 1u, rbsp, err)) return false;
+    Sps local_sps[32];
+    Pps local_pps[256];
+    local_sps[sps.sps_id] = sps;
+    local_pps[pps.pps_id] = pps;
+    SliceHeader sh;
+    const Sps* sp = nullptr;
+    const Pps* pp = nullptr;
+    if (!parse_slice_header(rbsp.data(), rbsp.size(), nal.header,
+                            local_sps, local_pps, sh, sp, pp, err)) {
+        return false;
     }
-    return true;
+    return pp->entropy_coding_mode_flag
+        ? decode_cabac_slice(rbsp.data(), rbsp.size(), *sp, sh, out, err)
+        : decode_cavlc_slice(rbsp.data(), rbsp.size(), *sp, sh, out, err);
 }
 
 } // namespace
@@ -190,14 +174,16 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
 
     struct SliceJob {
         std::size_t nal_idx = 0;
-        Sps sps;
-        Pps pps;
+        uint32_t sps_idx = 0;
+        uint32_t pps_idx = 0;
     };
 
     Sps sps_tab[32];
     Pps pps_tab[256];
-    std::array<std::size_t, 32> sps_last_nal{};
-    sps_last_nal.fill(nals.size());
+    std::vector<Sps> sps_pool;
+    std::vector<Pps> pps_pool;
+    std::array<uint32_t, 32> sps_pool_idx{};
+    std::array<uint32_t, 256> pps_pool_idx{};
     std::vector<std::vector<uint8_t>> rewritten_nals(nals.size());
     std::vector<bool> nal_rewritten(nals.size(), false);
     std::vector<SliceJob> jobs;
@@ -205,7 +191,7 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
     std::vector<uint8_t> out_rbsp;
     std::vector<uint8_t> out_ebsp;
     std::array<bool, 32> sps_needs_cabac{};
-    std::vector<std::pair<std::size_t, Sps>> sps_nals;
+    std::vector<std::pair<std::size_t, uint32_t>> sps_nals;
 
     bool has_any_slice = false;
     bool has_cavlc_slice = false;
@@ -239,8 +225,10 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
                 return false;
             }
             sps_tab[sps.sps_id] = sps;
-            sps_last_nal[sps.sps_id] = i;
-            sps_nals.emplace_back(i, sps);
+            const uint32_t s_idx = static_cast<uint32_t>(sps_pool.size());
+            sps_pool_idx[sps.sps_id] = s_idx;
+            sps_pool.push_back(std::move(sps));
+            sps_nals.emplace_back(i, s_idx);
         } else if (t == 8u) {
             has_prev_slice = false;
             if (!ebsp_to_rbsp(p + 1u, nal.payload_len - 1u, rbsp, err)) {
@@ -253,6 +241,9 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
                 return false;
             }
             pps_tab[pps.pps_id] = pps;
+            const uint32_t p_idx = static_cast<uint32_t>(pps_pool.size());
+            pps_pool_idx[pps.pps_id] = p_idx;
+            pps_pool.push_back(pps);
             if (!pps.entropy_coding_mode_flag) {
                 if (!pps.supported) {
                     msg.report(MessageLevel::error, "unsupported PPS: " + pps.unsupported_reason);
@@ -315,8 +306,8 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
                 has_cavlc_slice = true;
                 SliceJob job;
                 job.nal_idx = i;
-                job.sps = *sp;
-                job.pps = *pp;
+                job.sps_idx = sps_pool_idx[sp->sps_id];
+                job.pps_idx = pps_pool_idx[pp->pps_id];
                 jobs.push_back(job);
             }
         } else if (t == 6u || t == 9u || t == 10u || t == 11u) {
@@ -344,7 +335,8 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
 
     // rewrite all SPS NALs referenced by converted CAVLC PPSs
     bool warned_hrd = false;
-    for (const auto& [nal_idx, sps] : sps_nals) {
+    for (const auto& [nal_idx, s_idx] : sps_nals) {
+        const Sps& sps = sps_pool[s_idx];
         if (!sps_needs_cabac[sps.sps_id]) continue;
         if (sps.hrd_present && !warned_hrd) {
             warned_hrd = true;
@@ -371,11 +363,11 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
 
     // transcode all CAVLC slices in parallel (end-to-end verify runs below when cfg.verify is true)
     struct JobOut {
-        bool ok = false;
         std::vector<uint8_t> nal;
-        uint8_t slice_type_mod = 0;
-        uint32_t cabac_init_idc = 0;
         std::string err;
+        uint32_t cabac_init_idc = 0;
+        uint8_t slice_type_mod = 0;
+        bool ok = false;
     };
     std::vector<JobOut> results(jobs.size());
 
@@ -384,7 +376,7 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
         const AnnexBNal& nal = nals[job.nal_idx];
         JobOut& r = results[j];
         r.ok = transcode_slice_nal(data + nal.payload_off, nal.payload_len,
-                                   job.sps, job.pps,
+                                   sps_pool[job.sps_idx], pps_pool[job.pps_idx],
                                    cfg.optimize_cabac_init, cfg.forced_cabac_init_idc,
                                    false,
                                    r.nal, r.slice_type_mod, r.cabac_init_idc, r.err);
@@ -409,10 +401,18 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
             }
         }
     }
+    std::vector<JobOut>().swap(results);
+    std::vector<SliceJob>().swap(jobs);
 
-    // deterministic reassembly
+    // deterministic reassembly (release each rewritten slice immediately to keep peak RSS low)
+    std::size_t assembled_size = 0;
+    for (std::size_t i = 0; i < nals.size(); ++i) {
+        const AnnexBNal& nal = nals[i];
+        assembled_size += nal.sc_len + (nal_rewritten[i] ? rewritten_nals[i].size() : nal.payload_len) +
+                          nal.trailing_zeros;
+    }
     std::vector<uint8_t> assembled;
-    assembled.reserve(size);
+    assembled.reserve(assembled_size);
     for (std::size_t i = 0; i < nals.size(); ++i) {
         const AnnexBNal& nal = nals[i];
         assembled.insert(assembled.end(),
@@ -420,6 +420,7 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
         if (nal_rewritten[i]) {
             assembled.insert(assembled.end(),
                              rewritten_nals[i].begin(), rewritten_nals[i].end());
+            std::vector<uint8_t>().swap(rewritten_nals[i]);
         } else {
             assembled.insert(assembled.end(),
                              data + nal.payload_off, data + nal.payload_off + nal.payload_len);
@@ -428,6 +429,12 @@ bool process_annexb_buffer(const uint8_t* data, std::size_t size,
             assembled.insert(assembled.end(), nal.trailing_zeros, 0u);
         }
     }
+    std::vector<std::vector<uint8_t>>().swap(rewritten_nals);
+    std::vector<AnnexBNal>().swap(nals);
+    std::vector<bool>().swap(nal_rewritten);
+    std::vector<Sps>().swap(sps_pool);
+    std::vector<Pps>().swap(pps_pool);
+    std::vector<std::pair<std::size_t, uint32_t>>().swap(sps_nals);
 
     if (cfg.only_if_smaller && assembled.size() >= size) {
         msg.report(MessageLevel::info, "CABAC output is not smaller, leaving input untouched");
@@ -489,32 +496,73 @@ bool process_annexb_file(const std::filesystem::path& input,
 bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
                            const uint8_t* b, std::size_t b_size,
                            Messages& msg, const Config* cfg) {
-    std::vector<SliceData> sa;
-    std::vector<SliceData> sb;
-    std::vector<uint8_t> nv_a;
-    std::vector<uint8_t> nv_b;
+    PrescannedAnnexB pa;
+    PrescannedAnnexB pb;
     std::string err;
-    if (!decode_stream_slices(a, a_size, sa, nv_a, err, cfg)) {
+    if (!prescan_annexb_verify_stream(a, a_size, pa, err)) {
         msg.report(MessageLevel::error, "verify stream A decode error: " + err);
         return false;
     }
-    if (!decode_stream_slices(b, b_size, sb, nv_b, err, cfg)) {
+    if (!prescan_annexb_verify_stream(b, b_size, pb, err)) {
         msg.report(MessageLevel::error, "verify stream B decode error: " + err);
         return false;
     }
-    if (nv_a != nv_b) {
+    if (pa.non_vcl_signature != pb.non_vcl_signature) {
         msg.report(MessageLevel::error, "verify mismatch in non-VCL NAL units");
         return false;
     }
-    if (sa.size() != sb.size()) {
+    if (pa.slices.size() != pb.slices.size()) {
         msg.report(MessageLevel::error, "verify slice count mismatch");
         return false;
     }
-    for (std::size_t i = 0; i < sa.size(); ++i) {
-        if (!slices_equal(sa[i], sb[i])) {
-            msg.report(MessageLevel::error, "verify symbol mismatch in slice #" + std::to_string(i));
-            return false;
+
+    // decode and compare one slice pair at a time per worker so RAM stays O(threads)
+    const std::size_t n_slices = pa.slices.size();
+    Config local_cfg;
+    local_cfg.max_threads = 1u;
+    const Config& run_cfg = cfg ? *cfg : local_cfg;
+
+    std::atomic<bool> failed{false};
+    std::mutex err_mu;
+    std::size_t first_err_idx = n_slices;
+    std::string first_err;
+
+    auto record_err = [&](std::size_t idx, std::string text) {
+        failed.store(true, std::memory_order_relaxed);
+        const std::scoped_lock lock(err_mu);
+        if (idx < first_err_idx) {
+            first_err_idx = idx;
+            first_err = std::move(text);
         }
+    };
+
+    run_parallel(n_slices, run_cfg, [&](std::size_t j) {
+        if (failed.load(std::memory_order_relaxed)) return;
+        const VerifySliceRef& ra = pa.slices[j];
+        const VerifySliceRef& rb = pb.slices[j];
+        SliceData sa;
+        SliceData sb;
+        std::string lerr;
+        if (!decode_one_verify_slice(a, pa.nals[ra.nal_idx],
+                                     pa.sps_pool[ra.sps_idx], pa.pps_pool[ra.pps_idx],
+                                     sa, lerr)) {
+            record_err(j, "verify stream A decode error: " + lerr);
+            return;
+        }
+        if (!decode_one_verify_slice(b, pb.nals[rb.nal_idx],
+                                     pb.sps_pool[rb.sps_idx], pb.pps_pool[rb.pps_idx],
+                                     sb, lerr)) {
+            record_err(j, "verify stream B decode error: " + lerr);
+            return;
+        }
+        if (!slices_equal(sa, sb)) {
+            record_err(j, "verify symbol mismatch in slice #" + std::to_string(j));
+        }
+    });
+
+    if (failed.load(std::memory_order_relaxed)) {
+        msg.report(MessageLevel::error, first_err);
+        return false;
     }
     return true;
 }
