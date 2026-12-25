@@ -66,6 +66,7 @@ cfg.on_message = [&](cavlc2cabac::MessageLevel level, std::string_view text) {
 
 cavlc2cabac::Stats stats;
 bool ok = cavlc2cabac::convert_file("input.mp4", "output.mp4", cfg, &stats);
+bool eq = cavlc2cabac::verify_equal("input.mp4", "output.mp4", cfg);
 ```
 
 ## License

@@ -127,7 +127,7 @@ int run_cli(const std::vector<std::filesystem::path>& args) {
             std::fprintf(stderr, "Error: --verify requires two file paths\n");
             return EXIT_FAILURE;
         }
-        const bool ok = cavlc2cabac::verify_equal(pos[0], pos[1]);
+        const bool ok = cavlc2cabac::verify_equal(pos[0], pos[1], cfg);
         if (cfg.verbose) std::printf("%s\n", ok ? "OK" : "MISMATCH");
         return ok ? EXIT_SUCCESS : EXIT_FAILURE;
     }

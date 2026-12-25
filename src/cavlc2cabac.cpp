@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 namespace cavlc2cabac {
 
@@ -59,11 +60,19 @@ bool convert_annexb_buffer(const uint8_t* data, std::size_t size,
 
 bool verify_annexb_equal(const uint8_t* a, std::size_t a_size,
                          const uint8_t* b, std::size_t b_size,
-                         MessageSink on_message) {
-    detail::Messages msg(std::move(on_message), false);
-    const bool ok = detail::verify_annexb_buffers(a, a_size, b, b_size, msg);
+                         const Config& cfg) {
+    detail::Messages msg(cfg.on_message, cfg.verbose);
+    const bool ok = detail::verify_annexb_buffers(a, a_size, b, b_size, msg, &cfg);
     msg.flush();
     return ok;
+}
+
+bool verify_annexb_equal(const uint8_t* a, std::size_t a_size,
+                         const uint8_t* b, std::size_t b_size,
+                         MessageSink on_message) {
+    Config cfg;
+    cfg.on_message = std::move(on_message);
+    return verify_annexb_equal(a, a_size, b, b_size, cfg);
 }
 
 bool convert_file(const std::filesystem::path& input,
@@ -95,8 +104,8 @@ bool convert_file(const std::filesystem::path& input,
 
 bool verify_equal(const std::filesystem::path& a,
                   const std::filesystem::path& b,
-                  MessageSink on_message) {
-    detail::Messages msg(std::move(on_message), false);
+                  const Config& cfg) {
+    detail::Messages msg(cfg.on_message, cfg.verbose);
     const ContainerFormat fa = detect_format(a);
     const ContainerFormat fb = detect_format(b);
     if (fa == ContainerFormat::unknown || fa != fb) {
@@ -105,10 +114,18 @@ bool verify_equal(const std::filesystem::path& a,
         return false;
     }
     const bool ok = (fa == ContainerFormat::annexb)
-                  ? detail::verify_annexb_files(a, b, msg)
-                  : detail::verify_isobmff_files(a, b, msg);
+                  ? detail::verify_annexb_files(a, b, msg, &cfg)
+                  : detail::verify_isobmff_files(a, b, msg, &cfg);
     msg.flush();
     return ok;
+}
+
+bool verify_equal(const std::filesystem::path& a,
+                  const std::filesystem::path& b,
+                  MessageSink on_message) {
+    Config cfg;
+    cfg.on_message = std::move(on_message);
+    return verify_equal(a, b, cfg);
 }
 
 } // namespace cavlc2cabac

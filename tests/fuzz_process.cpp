@@ -71,7 +71,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
         if (cavlc2cabac::convert_annexb_buffer(data, size, out, cfg, &st)) {
             if (st.modified) {
                 fuzz_check(cavlc2cabac::verify_annexb_equal(
-                    data, size, out.data(), out.size(), cfg.on_message));
+                    data, size, out.data(), out.size(), cfg));
                 std::vector<uint8_t> out2;
                 cavlc2cabac::Stats st2;
                 fuzz_check(cavlc2cabac::convert_annexb_buffer(
@@ -97,7 +97,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, std::size_t size) {
             cavlc2cabac::Stats st;
             if (cavlc2cabac::convert_file(p_in, p_out, cfg, &st)) {
                 if (st.modified) {
-                    fuzz_check(cavlc2cabac::verify_equal(p_in, p_out, cfg.on_message));
+                    fuzz_check(cavlc2cabac::verify_equal(p_in, p_out, cfg));
                     const auto p_out2 = dir / ("out2_" + std::to_string(id & 7u) + ".bin");
                     cavlc2cabac::Stats st2;
                     fuzz_check(cavlc2cabac::convert_file(p_out, p_out2, cfg, &st2));

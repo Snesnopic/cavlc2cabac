@@ -495,7 +495,7 @@ bool process_annexb_file(const std::filesystem::path& input,
 
 bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
                            const uint8_t* b, std::size_t b_size,
-                           Messages& msg) {
+                           Messages& msg, const Config* cfg) {
     PrescannedAnnexB pa;
     PrescannedAnnexB pb;
     std::string err;
@@ -567,7 +567,7 @@ bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
 
 bool verify_annexb_files(const std::filesystem::path& a,
                          const std::filesystem::path& b,
-                         Messages& msg) {
+                         Messages& msg, const Config* cfg) {
     std::vector<uint8_t> ba;
     std::vector<uint8_t> bb;
     std::string err;
@@ -575,7 +575,7 @@ bool verify_annexb_files(const std::filesystem::path& a,
         msg.report(MessageLevel::error, err);
         return false;
     }
-    return verify_annexb_buffers(ba.data(), ba.size(), bb.data(), bb.size(), msg);
+    return verify_annexb_buffers(ba.data(), ba.size(), bb.data(), bb.size(), msg, cfg);
 }
 
 } // namespace cavlc2cabac::detail

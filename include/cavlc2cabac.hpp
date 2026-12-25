@@ -55,7 +55,11 @@ bool convert_annexb_buffer(const uint8_t* data, std::size_t size,
 
 bool verify_annexb_equal(const uint8_t* a, std::size_t a_size,
                          const uint8_t* b, std::size_t b_size,
-                         MessageSink on_message = {});
+                         const Config& cfg = {});
+
+bool verify_annexb_equal(const uint8_t* a, std::size_t a_size,
+                         const uint8_t* b, std::size_t b_size,
+                         MessageSink on_message);
 
 bool convert_file(const std::filesystem::path& input,
                   const std::filesystem::path& output,
@@ -64,7 +68,11 @@ bool convert_file(const std::filesystem::path& input,
 
 bool verify_equal(const std::filesystem::path& a,
                   const std::filesystem::path& b,
-                  MessageSink on_message = {});
+                  const Config& cfg = {});
+
+bool verify_equal(const std::filesystem::path& a,
+                  const std::filesystem::path& b,
+                  MessageSink on_message);
 
 } // namespace cavlc2cabac
 

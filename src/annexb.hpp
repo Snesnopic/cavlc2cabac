@@ -25,7 +25,7 @@ bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
 
 bool verify_annexb_files(const std::filesystem::path& a,
                          const std::filesystem::path& b,
-                         Messages& msg);
+                         Messages& msg, const Config* cfg = nullptr);
 
 } // namespace cavlc2cabac::detail
 
