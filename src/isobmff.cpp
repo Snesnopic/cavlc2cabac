@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -2591,7 +2592,14 @@ bool verify_isobmff_files(const std::filesystem::path& a,
             if (vbatch.empty()) return true;
             std::vector<uint8_t> ok_flags(vbatch.size(), 0u);
             std::vector<std::string> errs(vbatch.size());
+            std::atomic<std::size_t> first_fail{vbatch.size()};
+            auto note_fail = [&](std::size_t idx) {
+                std::size_t prev = first_fail.load(std::memory_order_relaxed);
+                while (idx < prev &&
+                       !first_fail.compare_exchange_weak(prev, idx, std::memory_order_relaxed)) {}
+            };
             run_parallel(vbatch.size(), run_cfg, [&](std::size_t j) {
+                if (j >= first_fail.load(std::memory_order_relaxed)) return;
                 auto& vj = vbatch[j];
                 std::vector<SliceData> slices_a, slices_b;
                 std::vector<uint8_t> nv_a, nv_b;
@@ -2601,15 +2609,18 @@ bool verify_isobmff_files(const std::filesystem::path& a,
                     !decode_avcc_sample_slices(vj.sb.data(), vj.sb.size(), tb.avcc.nal_length_size,
                                                vj.sps_b, vj.pps_b, slices_b, nv_b, lerr)) {
                     errs[j] = "verify_equal: AVCC sample decode error: " + lerr;
+                    note_fail(j);
                     return;
                 }
                 if (nv_a != nv_b || slices_a.size() != slices_b.size()) {
                     errs[j] = "verify_equal: non-VCL or slice count mismatch in sample #" + std::to_string(vj.sidx);
+                    note_fail(j);
                     return;
                 }
                 for (std::size_t si = 0; si < slices_a.size(); ++si) {
                     if (!slices_equal(slices_a[si], slices_b[si])) {
                         errs[j] = "verify_equal: symbol mismatch in sample #" + std::to_string(vj.sidx);
+                        note_fail(j);
                         return;
                     }
                 }

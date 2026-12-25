@@ -495,7 +495,7 @@ bool process_annexb_file(const std::filesystem::path& input,
 
 bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
                            const uint8_t* b, std::size_t b_size,
-                           Messages& msg, const Config* cfg) {
+                           Messages& msg) {
     PrescannedAnnexB pa;
     PrescannedAnnexB pb;
     std::string err;
@@ -522,22 +522,20 @@ bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
     local_cfg.max_threads = 1u;
     const Config& run_cfg = cfg ? *cfg : local_cfg;
 
-    std::atomic<bool> failed{false};
+    std::atomic<std::size_t> first_err_idx{n_slices};
     std::mutex err_mu;
-    std::size_t first_err_idx = n_slices;
     std::string first_err;
 
     auto record_err = [&](std::size_t idx, std::string text) {
-        failed.store(true, std::memory_order_relaxed);
         const std::scoped_lock lock(err_mu);
-        if (idx < first_err_idx) {
-            first_err_idx = idx;
+        if (idx < first_err_idx.load(std::memory_order_relaxed)) {
+            first_err_idx.store(idx, std::memory_order_relaxed);
             first_err = std::move(text);
         }
     };
 
     run_parallel(n_slices, run_cfg, [&](std::size_t j) {
-        if (failed.load(std::memory_order_relaxed)) return;
+        if (j >= first_err_idx.load(std::memory_order_relaxed)) return;
         const VerifySliceRef& ra = pa.slices[j];
         const VerifySliceRef& rb = pb.slices[j];
         SliceData sa;
@@ -560,7 +558,7 @@ bool verify_annexb_buffers(const uint8_t* a, std::size_t a_size,
         }
     });
 
-    if (failed.load(std::memory_order_relaxed)) {
+    if (first_err_idx.load(std::memory_order_relaxed) < n_slices) {
         msg.report(MessageLevel::error, first_err);
         return false;
     }
