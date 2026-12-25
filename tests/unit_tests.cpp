@@ -16,6 +16,7 @@
 #include <fstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #ifndef _WIN32
@@ -1078,6 +1079,237 @@ void suite6_api_threading_unicode_and_fs() {
         CHECK(sst.mp4_padding_saved_bytes == 500u * 8u);
         std::printf("  [scale] 2000 chunks + 500 free boxes (4000 slices) in %lld ms\n",
                     static_cast<long long>(ms));
+    }
+
+    // 6f: verify_annexb_equal & verify_equal with Config / external parallel_for and deterministic error order
+    {
+        auto build_mutated_cabac = [](const std::vector<uint8_t>& cavlc_stream,
+                                      const std::vector<std::size_t>& slice_indices,
+                                      std::vector<uint8_t>* out_sps = nullptr,
+                                      std::vector<uint8_t>* out_pps = nullptr,
+                                      std::vector<std::vector<uint8_t>>* out_samples = nullptr) {
+            std::vector<AnnexBNal> nals;
+            std::string err;
+            CHECK(parse_annexb_nals(cavlc_stream.data(), cavlc_stream.size(), nals, err));
+            std::array<Sps, 32> sps_tab{};
+            std::array<Pps, 256> pps_tab{};
+            std::size_t vcl_idx = 0;
+            std::vector<uint8_t> mutated;
+            std::vector<uint8_t> cur_sample;
+            auto flush_sample = [&]() {
+                if (out_samples && !cur_sample.empty()) {
+                    out_samples->push_back(std::move(cur_sample));
+                    cur_sample.clear();
+                }
+            };
+            for (const auto& nal : nals) {
+                std::vector<uint8_t> payload(cavlc_stream.data() + nal.payload_off,
+                                             cavlc_stream.data() + nal.payload_off + nal.payload_len);
+                const uint8_t nt = nal.nal_type();
+                if (nt == 7u) {
+                    std::vector<uint8_t> rbsp, new_rbsp, new_ebsp;
+                    Sps sps;
+                    CHECK(ebsp_to_rbsp(payload.data() + 1u, payload.size() - 1u, rbsp, err));
+                    CHECK(parse_sps(rbsp.data(), rbsp.size(), sps, err));
+                    sps_tab[sps.sps_id] = sps;
+                    CHECK(rewrite_sps_for_cabac(rbsp.data(), rbsp.size(), sps, new_rbsp));
+                    rbsp_to_ebsp(new_rbsp.data(), new_rbsp.size(), new_ebsp);
+                    payload.resize(1u + new_ebsp.size());
+                    std::memcpy(payload.data() + 1u, new_ebsp.data(), new_ebsp.size());
+                    if (out_sps) *out_sps = payload;
+                } else if (nt == 8u) {
+                    std::vector<uint8_t> rbsp, new_rbsp, new_ebsp;
+                    Pps pps;
+                    CHECK(ebsp_to_rbsp(payload.data() + 1u, payload.size() - 1u, rbsp, err));
+                    CHECK(parse_pps(rbsp.data(), rbsp.size(), pps, err));
+                    pps_tab[pps.pps_id] = pps;
+                    CHECK(rewrite_pps_for_cabac(rbsp.data(), rbsp.size(), pps, new_rbsp));
+                    rbsp_to_ebsp(new_rbsp.data(), new_rbsp.size(), new_ebsp);
+                    payload.resize(1u + new_ebsp.size());
+                    std::memcpy(payload.data() + 1u, new_ebsp.data(), new_ebsp.size());
+                    if (out_pps) *out_pps = payload;
+                } else if (nt == 6u) {
+                    if (out_samples && cur_sample.empty()) {
+                        uint8_t lb[4];
+                        write_be32(lb, static_cast<uint32_t>(payload.size()));
+                        cur_sample.insert(cur_sample.end(), lb, lb + 4);
+                        append_vec(cur_sample, payload);
+                    }
+                } else if (nt == 1u || nt == 5u) {
+                    std::vector<uint8_t> rbsp;
+                    SliceHeader sh;
+                    SliceData sd;
+                    const Sps* asps = nullptr;
+                    const Pps* apps = nullptr;
+                    CHECK(ebsp_to_rbsp(payload.data() + 1u, payload.size() - 1u, rbsp, err));
+                    CHECK(parse_slice_header(rbsp.data(), rbsp.size(), payload[0],
+                                             sps_tab.data(), pps_tab.data(),
+                                             sh, asps, apps, err));
+                    CHECK(decode_cavlc_slice(rbsp.data(), rbsp.size(), *asps, sh, sd, err));
+                    const bool want = std::find(slice_indices.begin(), slice_indices.end(), vcl_idx) !=
+                                      slice_indices.end();
+                    if (want) {
+                        if (!sd.mvds.empty()) sd.mvds[0][0] += 1;
+                        else if (!sd.pcm_bytes.empty()) sd.pcm_bytes[0] ^= 1u;
+                        else sd.mbs[0].intra_chroma_pred_mode ^= 1u;
+                    }
+                    std::vector<uint8_t> new_nal;
+                    CHECK(encode_cabac_slice_nal(rbsp.data(), rbsp.size(), payload[0],
+                                                 *asps, sh, sd, 0u, new_nal, err));
+                    payload = std::move(new_nal);
+                    // build_torture_annexb puts slices 0+1 in sample 0, then 2, 3, 4 each in its own sample
+                    if (out_samples) {
+                        if (vcl_idx == 2u || vcl_idx == 3u || vcl_idx == 4u) flush_sample();
+                        uint8_t lb[4];
+                        write_be32(lb, static_cast<uint32_t>(payload.size()));
+                        cur_sample.insert(cur_sample.end(), lb, lb + 4);
+                        append_vec(cur_sample, payload);
+                    }
+                    ++vcl_idx;
+                }
+                mutated.insert(mutated.end(), {0u, 0u, 0u, 1u});
+                append_vec(mutated, payload);
+            }
+            flush_sample();
+            return mutated;
+        };
+
+        auto make_verify_cfg = [&](bool use_threads, bool reverse_order,
+                                   std::atomic<int>& calls, std::atomic<bool>& bad_tid,
+                                   std::vector<std::string>& msgs) {
+            Config vc;
+            vc.max_threads = 1u;
+            if (use_threads) {
+                vc.parallel_for = [&, reverse_order](std::size_t n, const std::function<void(std::size_t)>& body) {
+                    ++calls;
+                    if (reverse_order) {
+                        // run strictly in reverse order on a worker thread so later failing slices finish first
+                        std::thread t([&]() {
+                            for (std::size_t i = n; i-- > 0;) body(i);
+                        });
+                        t.join();
+                    } else {
+                        std::vector<std::thread> ts;
+                        ts.reserve(n);
+                        for (std::size_t i = n; i-- > 0;) {
+                            ts.emplace_back([&, i]() { body(i); });
+                        }
+                        for (auto& t : ts) t.join();
+                    }
+                };
+            }
+            vc.on_message = [&, main_tid](MessageLevel, std::string_view text) {
+                if (std::this_thread::get_id() != main_tid) bad_tid = true;
+                msgs.emplace_back(text);
+            };
+            return vc;
+        };
+
+        // Annex-B buffer + file verification with external parallel_for
+        const auto p_h264_in = dir / "vpar_in.h264";
+        const auto p_h264_out = dir / "vpar_out.h264";
+        const auto p_h264_mut1 = dir / "vpar_mut1.h264";
+        const auto p_h264_mut2 = dir / "vpar_mut2.h264";
+        write_all(p_h264_in, annexb);
+        write_all(p_h264_out, out);
+        const auto mut_one = build_mutated_cabac(annexb, {2u});
+        const auto mut_two = build_mutated_cabac(annexb, {1u, 3u});
+        write_all(p_h264_mut1, mut_one);
+        write_all(p_h264_mut2, mut_two);
+
+        {
+            std::atomic<int> calls{0};
+            std::atomic<bool> bad_tid{false};
+            std::vector<std::string> msgs;
+            Config vc = make_verify_cfg(true, false, calls, bad_tid, msgs);
+            CHECK(verify_annexb_equal(annexb.data(), annexb.size(), out.data(), out.size(), vc));
+            CHECK(calls.load() > 0 && !bad_tid.load() && msgs.empty());
+
+            calls = 0;
+            CHECK(verify_equal(p_h264_in, p_h264_out, vc));
+            CHECK(calls.load() > 0 && !bad_tid.load() && msgs.empty());
+
+            // legacy MessageSink overload still compiles and succeeds
+            CHECK(verify_annexb_equal(annexb.data(), annexb.size(), out.data(), out.size(),
+                                      [](MessageLevel, std::string_view) {}));
+            CHECK(verify_equal(p_h264_in, p_h264_out, [](MessageLevel, std::string_view) {}));
+        }
+
+        // Single and multiple mutated slices: parallel_for (concurrent & reversed) matches serial error exactly
+        for (const auto& [mut_buf, mut_path, expected_slice] : {
+                 std::tuple<const std::vector<uint8_t>*, std::filesystem::path, std::string>{&mut_one, p_h264_mut1, "#2"},
+                 std::tuple<const std::vector<uint8_t>*, std::filesystem::path, std::string>{&mut_two, p_h264_mut2, "#1"}}) {
+            std::atomic<int> scalls{0};
+            std::atomic<bool> sbad{false};
+            std::vector<std::string> smsg_buf, smsg_file;
+            Config sc_buf = make_verify_cfg(false, false, scalls, sbad, smsg_buf);
+            CHECK(!verify_annexb_equal(annexb.data(), annexb.size(), mut_buf->data(), mut_buf->size(), sc_buf));
+            CHECK(smsg_buf.size() == 1u && smsg_buf[0].find(expected_slice) != std::string::npos);
+
+            Config sc_file = make_verify_cfg(false, false, scalls, sbad, smsg_file);
+            CHECK(!verify_equal(p_h264_in, mut_path, sc_file));
+            CHECK(smsg_file == smsg_buf);
+
+            for (const bool rev : {false, true}) {
+                std::atomic<int> pcalls{0};
+                std::atomic<bool> pbad{false};
+                std::vector<std::string> pmsg_buf, pmsg_file;
+                Config pc_buf = make_verify_cfg(true, rev, pcalls, pbad, pmsg_buf);
+                CHECK(!verify_annexb_equal(annexb.data(), annexb.size(), mut_buf->data(), mut_buf->size(), pc_buf));
+                CHECK(pcalls.load() > 0 && !pbad.load() && pmsg_buf == smsg_buf);
+
+                pcalls = 0;
+                Config pc_file = make_verify_cfg(true, rev, pcalls, pbad, pmsg_file);
+                CHECK(!verify_equal(p_h264_in, mut_path, pc_file));
+                CHECK(pcalls.load() > 0 && !pbad.load() && pmsg_file == smsg_file);
+            }
+        }
+
+        // ISOBMFF verification with external parallel_for (valid + mutated samples #1 and #3)
+        std::vector<std::vector<uint8_t>> mp4_samples;
+        std::vector<uint8_t> mp4_sps, mp4_pps;
+        (void)build_torture_annexb(&mp4_samples, &mp4_sps, &mp4_pps);
+        IsoBuildOpts o;
+        o.add_padding = false;
+        const auto mp4_in_bytes = build_test_mp4(mp4_sps, mp4_pps, mp4_samples, o);
+        const auto p_mp4_in = dir / "vpar_in.mp4";
+        const auto p_mp4_out = dir / "vpar_out.mp4";
+        const auto p_mp4_mut = dir / "vpar_mut.mp4";
+        write_all(p_mp4_in, mp4_in_bytes);
+        Config conv_cfg;
+        conv_cfg.only_if_smaller = false;
+        CHECK(convert_file(p_mp4_in, p_mp4_out, conv_cfg));
+
+        std::vector<uint8_t> cabac_sps, cabac_pps;
+        std::vector<std::vector<uint8_t>> mut_mp4_samples;
+        (void)build_mutated_cabac(annexb, {2u, 4u}, &cabac_sps, &cabac_pps, &mut_mp4_samples);
+        CHECK(mut_mp4_samples.size() == mp4_samples.size());
+        write_all(p_mp4_mut, build_test_mp4(cabac_sps, cabac_pps, mut_mp4_samples, o));
+
+        {
+            std::atomic<int> calls{0};
+            std::atomic<bool> bad_tid{false};
+            std::vector<std::string> msgs;
+            Config vc = make_verify_cfg(true, false, calls, bad_tid, msgs);
+            CHECK(verify_equal(p_mp4_in, p_mp4_out, vc));
+            CHECK(calls.load() > 0 && !bad_tid.load() && msgs.empty());
+
+            std::atomic<int> scalls{0};
+            std::atomic<bool> sbad{false};
+            std::vector<std::string> smsg;
+            Config sc = make_verify_cfg(false, false, scalls, sbad, smsg);
+            CHECK(!verify_equal(p_mp4_in, p_mp4_mut, sc));
+            CHECK(smsg.size() == 1u && smsg[0].find("sample #1") != std::string::npos);
+
+            for (const bool rev : {false, true}) {
+                std::atomic<int> pcalls{0};
+                std::atomic<bool> pbad{false};
+                std::vector<std::string> pmsg;
+                Config pc = make_verify_cfg(true, rev, pcalls, pbad, pmsg);
+                CHECK(!verify_equal(p_mp4_in, p_mp4_mut, pc));
+                CHECK(pcalls.load() > 0 && !pbad.load() && pmsg == smsg);
+            }
+        }
     }
 
     std::filesystem::remove_all(dir);
