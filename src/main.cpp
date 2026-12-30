@@ -8,7 +8,7 @@
 #include <vector>
 
 #ifndef CAVLC2CABAC_VERSION
-#define CAVLC2CABAC_VERSION "0.1.0"
+#define CAVLC2CABAC_VERSION "1.0.0"
 #endif
 
 namespace {
